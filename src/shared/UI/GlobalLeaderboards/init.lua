@@ -1,6 +1,7 @@
 -- GlobalLeaderboards In-World Module
 -- Manages in-world leaderboard boards (SurfaceGui on physical parts)
 
+local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 
@@ -46,7 +47,8 @@ function GlobalLeaderboards.Initialize(self: GlobalLeaderboards)
 	print("[GlobalLeaderboards] Starting initialization...")
 
 	-- Find leaderboard boards in the workspace
-	-- Expected structure: Workspace.LeaderboardBoards (folder containing Parts with SurfaceGuis)
+	-- Expected structure: Workspace.LeaderboardBoards (folder containing Parts)
+	-- SurfaceGuis will be created client-side in PlayerGui and adornee'd to these parts
 	local leaderboardBoards = Workspace:WaitForChild("LeaderboardBoards", 5)
 
 	if not leaderboardBoards then
@@ -118,15 +120,28 @@ end
 -- Setup a single leaderboard board (Part with SurfaceGui)
 -- Each board shows ALL leaderboard types with tabs to switch between them
 function GlobalLeaderboards._setupBoard(self: GlobalLeaderboards, boardPart: Part): BoardData?
-	-- Find or create SurfaceGui on the board part
-	local surfaceGui = boardPart:FindFirstChildOfClass("SurfaceGui")
-	if not surfaceGui then
-		warn(`[GlobalLeaderboards] No SurfaceGui found on board: {boardPart.Name}`)
-		return nil
-	end
+	-- Create SurfaceGui in PlayerGui (client-side, created from StarterPlayerScripts context)
+	local player = Players.LocalPlayer
+	local playerGui = player:WaitForChild("PlayerGui")
 
-	-- Clear existing content
-	surfaceGui:ClearAllChildren()
+	-- Check if SurfaceGui already exists for this board (in case of re-initialization)
+	local surfaceGuiName = `LeaderboardSurfaceGui_{boardPart.Name}`
+	local surfaceGui = playerGui:FindFirstChild(surfaceGuiName)
+
+	if not surfaceGui then
+		-- Create new SurfaceGui
+		surfaceGui = Instance.new("SurfaceGui")
+		surfaceGui.Name = surfaceGuiName
+		surfaceGui.Adornee = boardPart
+		surfaceGui.Face = Enum.NormalId.Front
+		surfaceGui.LightInfluence = 0
+		surfaceGui.ResetOnSpawn = false
+		surfaceGui.Parent = playerGui
+		print(`[GlobalLeaderboards] Created SurfaceGui for board: {boardPart.Name}`)
+	else
+		-- Clear existing content if re-initializing
+		surfaceGui:ClearAllChildren()
+	end
 
 	-- Create main container frame
 	local mainFrame = Instance.new("Frame")

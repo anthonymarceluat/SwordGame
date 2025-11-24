@@ -8,6 +8,19 @@ local Players = game:GetService("Players")
 local LeaderboardServiceShared = require(ReplicatedStorage.Shared.Services.LeaderboardService.LeaderboardServiceShared)
 local Replica = require(ReplicatedStorage.Packages.Replica.ReplicaServer)
 
+local MAX_LEADERBOARD_ENTRIES = 100
+local DEFAULT_REFRESH_INTERVAL = 60
+local REFRESH_INTERVAL_BY_TIMEFRAME = {
+	Weekly = 60,
+	Monthly = 120,
+	Lifetime = 300,
+}
+local REQUEST_SPACING_SECONDS = 0.5
+local MIN_REFRESH_INTERVAL = 15
+local MAX_REFRESH_BACKOFF = 600
+local LOOP_JITTER_MIN = 5
+local LOOP_JITTER_MAX = 15
+
 -- Create the Leaderboards token (only needs to be done once)
 local LeaderboardsToken = Replica.Token("Leaderboards")
 
@@ -16,11 +29,71 @@ type LeaderboardType = LeaderboardServiceShared.LeaderboardType
 type TimeFrame = LeaderboardServiceShared.TimeFrame
 type Replica = any
 
+type LeaderboardDefinition = {
+	Key: string,
+	LeaderboardType: LeaderboardType,
+	TimeFrame: TimeFrame,
+}
+
+type LeaderboardCacheEntry = {
+	key: string,
+	leaderboardType: LeaderboardType,
+	timeFrame: TimeFrame,
+	data: { LeaderboardEntry },
+	rankIndex: { [number]: number },
+	lastUpdated: number,
+	lastAttempt: number,
+	nextRefresh: number,
+	isFetching: boolean,
+	failureCount: number,
+}
+
+type RefreshOptions = {
+	force: boolean?,
+	waitForResult: boolean?,
+	reason: string?,
+}
+
+local function getRefreshIntervalFor(timeFrame: TimeFrame): number
+	return REFRESH_INTERVAL_BY_TIMEFRAME[timeFrame] or DEFAULT_REFRESH_INTERVAL
+end
+
+local function copyEntries(entries: { LeaderboardEntry }, count: number?): { LeaderboardEntry }
+	local total = #entries
+	if total == 0 then
+		return {}
+	end
+
+	local limit = count or total
+	limit = math.clamp(limit, 0, math.min(total, MAX_LEADERBOARD_ENTRIES))
+
+	if limit == 0 then
+		return {}
+	end
+
+	local cloned = table.create(limit)
+	for i = 1, limit do
+		local entry = entries[i]
+		if entry then
+			cloned[i] = {
+				UserId = entry.UserId,
+				Username = entry.Username,
+				Value = entry.Value,
+				Rank = entry.Rank,
+			}
+		end
+	end
+
+	return cloned
+end
+
 type LeaderboardServiceServer = {
 	_orderedStores: { [string]: any },
 	_updateQueue: { { UserId: number, LeaderboardKey: string, Value: number } },
 	_isProcessingQueue: boolean,
 	_leaderboardReplica: Replica?,
+	_leaderboardCache: { [string]: LeaderboardCacheEntry },
+	_leaderboardDefinitions: { LeaderboardDefinition },
 	_usernameCache: { [number]: string },
 	_usernameFetchQueue: { number },
 	_isFetchingUsernames: boolean,
@@ -52,12 +125,32 @@ type LeaderboardServiceServer = {
 		range: number
 	) -> { LeaderboardEntry },
 	_getOrderedStore: (self: LeaderboardServiceServer, key: string) -> any,
+	_buildLeaderboardDefinitions: (self: LeaderboardServiceServer) -> { LeaderboardDefinition },
+	_getOrCreateCacheEntry: (
+		self: LeaderboardServiceServer,
+		leaderboardType: LeaderboardType,
+		timeFrame: TimeFrame
+	) -> LeaderboardCacheEntry,
+	_refreshLeaderboard: (
+		self: LeaderboardServiceServer,
+		leaderboardType: LeaderboardType,
+		timeFrame: TimeFrame,
+		options: RefreshOptions?
+	) -> { LeaderboardEntry },
+	_primeLeaderboards: (self: LeaderboardServiceServer) -> (),
+	_startRefreshLoops: (self: LeaderboardServiceServer) -> (),
 	_processUpdateQueue: (self: LeaderboardServiceServer) -> (),
 	_getUsernameFromId: (self: LeaderboardServiceServer, userId: number) -> string,
 	_fetchUsernameAsync: (self: LeaderboardServiceServer, userId: number) -> (),
 	_processUsernameQueue: (self: LeaderboardServiceServer) -> (),
+	_applyUsernameToCache: (self: LeaderboardServiceServer, userId: number, username: string) -> (),
 	_createLeaderboardReplica: (self: LeaderboardServiceServer) -> (),
-	_updateLeaderboardReplica: (self: LeaderboardServiceServer, leaderboardType: LeaderboardType, timeFrame: TimeFrame, data: { LeaderboardEntry }) -> (),
+	_updateLeaderboardReplica: (
+		self: LeaderboardServiceServer,
+		leaderboardType: LeaderboardType,
+		timeFrame: TimeFrame,
+		data: { LeaderboardEntry }
+	) -> (),
 	_refreshAllLeaderboards: (self: LeaderboardServiceServer) -> (),
 }
 
@@ -66,10 +159,57 @@ local LeaderboardServiceServer: LeaderboardServiceServer = {
 	_updateQueue = {},
 	_isProcessingQueue = false,
 	_leaderboardReplica = nil,
+	_leaderboardCache = {},
+	_leaderboardDefinitions = {},
 	_usernameCache = {},
 	_usernameFetchQueue = {},
 	_isFetchingUsernames = false,
 }
+
+function LeaderboardServiceServer._buildLeaderboardDefinitions(self: LeaderboardServiceServer)
+	local definitions: { LeaderboardDefinition } = {}
+
+	for _, leaderboardType in ipairs(LeaderboardServiceShared.GetLeaderboardTypes()) do
+		for _, timeFrame in ipairs(LeaderboardServiceShared.GetTimeFrames()) do
+			local key = LeaderboardServiceShared.GetLeaderboardKey(leaderboardType, timeFrame)
+			table.insert(definitions, {
+				Key = key,
+				LeaderboardType = leaderboardType,
+				TimeFrame = timeFrame,
+			})
+		end
+	end
+
+	self._leaderboardDefinitions = definitions
+	return definitions
+end
+
+function LeaderboardServiceServer._getOrCreateCacheEntry(
+	self: LeaderboardServiceServer,
+	leaderboardType: LeaderboardType,
+	timeFrame: TimeFrame
+): LeaderboardCacheEntry
+	local key = LeaderboardServiceShared.GetLeaderboardKey(leaderboardType, timeFrame)
+	local cache = self._leaderboardCache[key]
+
+	if not cache then
+		cache = {
+			key = key,
+			leaderboardType = leaderboardType,
+			timeFrame = timeFrame,
+			data = {},
+			rankIndex = {},
+			lastUpdated = 0,
+			lastAttempt = 0,
+			nextRefresh = 0,
+			isFetching = false,
+			failureCount = 0,
+		}
+		self._leaderboardCache[key] = cache
+	end
+
+	return cache
+end
 
 -- Create the global Leaderboards replica
 function LeaderboardServiceServer._createLeaderboardReplica(self: LeaderboardServiceServer)
@@ -111,24 +251,143 @@ function LeaderboardServiceServer._updateLeaderboardReplica(
 	self._leaderboardReplica:Set({leaderboardType, timeFrame}, data)
 end
 
+function LeaderboardServiceServer._refreshLeaderboard(
+	self: LeaderboardServiceServer,
+	leaderboardType: LeaderboardType,
+	timeFrame: TimeFrame,
+	options: RefreshOptions?
+): { LeaderboardEntry }
+	options = options or {}
+
+	local cache = self:_getOrCreateCacheEntry(leaderboardType, timeFrame)
+	local now = os.clock()
+	local refreshInterval = getRefreshIntervalFor(timeFrame)
+	local earliestNextRequest = math.max(cache.nextRefresh, cache.lastAttempt + MIN_REFRESH_INTERVAL)
+
+	if cache.isFetching then
+		if options.waitForResult then
+			repeat
+				task.wait()
+			until not cache.isFetching
+		end
+		return cache.data
+	end
+
+	if not options.force and now < earliestNextRequest then
+		return cache.data
+	end
+
+	cache.isFetching = true
+	cache.lastAttempt = now
+
+	local store = self:_getOrderedStore(cache.key)
+	local success, result = pcall(function()
+		return store:GetSortedAsync(false, MAX_LEADERBOARD_ENTRIES)
+	end)
+
+	if success and result then
+		local page = result:GetCurrentPage()
+		local entries = table.create(#page)
+		local rankIndex = {}
+		local rank = 1
+
+		for _, entry in ipairs(page) do
+			if rank > MAX_LEADERBOARD_ENTRIES then
+				break
+			end
+
+			local userId = tonumber(entry.key)
+			if userId then
+				local username = self:_getUsernameFromId(userId)
+				if username == "Loading..." then
+					self:_fetchUsernameAsync(userId)
+				end
+
+				local newEntry: LeaderboardEntry = {
+					UserId = userId,
+					Username = username,
+					Value = entry.value,
+					Rank = rank,
+				}
+
+				entries[#entries + 1] = newEntry
+				rankIndex[userId] = rank
+				rank += 1
+			end
+		end
+
+		cache.data = entries
+		cache.rankIndex = rankIndex
+		cache.lastUpdated = os.clock()
+		cache.failureCount = 0
+		cache.nextRefresh = cache.lastUpdated + refreshInterval
+
+		self:_updateLeaderboardReplica(leaderboardType, timeFrame, entries)
+	else
+		cache.failureCount += 1
+		local exponentialBackoff = 2 ^ math.min(cache.failureCount, 5)
+		local delay = math.min(refreshInterval * exponentialBackoff, MAX_REFRESH_BACKOFF)
+		cache.nextRefresh = now + delay
+		warn(
+			`[LeaderboardService] Failed to refresh {cache.key}: {result}. Retrying in {math.floor(delay)}s (attempt {cache.failureCount})`
+		)
+	end
+
+	cache.isFetching = false
+	return cache.data
+end
+
 -- Refresh all leaderboards and update the replica
 function LeaderboardServiceServer._refreshAllLeaderboards(self: LeaderboardServiceServer)
-	for _, leaderboardType in ipairs(LeaderboardServiceShared.GetLeaderboardTypes()) do
-		for _, timeFrame in ipairs(LeaderboardServiceShared.GetTimeFrames()) do
-			local data = self:GetTopPlayers(leaderboardType, timeFrame, 100)
-			self:_updateLeaderboardReplica(leaderboardType, timeFrame, data)
+	if #self._leaderboardDefinitions == 0 then
+		self:_buildLeaderboardDefinitions()
+	end
+
+	for index, definition in ipairs(self._leaderboardDefinitions) do
+		self:_refreshLeaderboard(definition.LeaderboardType, definition.TimeFrame, {
+			force = true,
+			waitForResult = true,
+			reason = "BulkRefresh",
+		})
+
+		if index < #self._leaderboardDefinitions then
+			task.wait(REQUEST_SPACING_SECONDS)
 		end
 	end
 	print("[LeaderboardService] Refreshed all leaderboards")
 end
 
+function LeaderboardServiceServer._primeLeaderboards(self: LeaderboardServiceServer)
+	if #self._leaderboardDefinitions == 0 then
+		self:_buildLeaderboardDefinitions()
+	end
+
+	self:_refreshAllLeaderboards()
+end
+
+function LeaderboardServiceServer._startRefreshLoops(self: LeaderboardServiceServer)
+	for index, definition in ipairs(self._leaderboardDefinitions) do
+		local currentDefinition = definition
+		local currentIndex = index
+		task.spawn(function()
+			task.wait((currentIndex - 1) * REQUEST_SPACING_SECONDS)
+
+			while true do
+				self:_refreshLeaderboard(currentDefinition.LeaderboardType, currentDefinition.TimeFrame)
+				local interval = getRefreshIntervalFor(currentDefinition.TimeFrame)
+				local jitter = math.random(LOOP_JITTER_MIN, LOOP_JITTER_MAX)
+				task.wait(interval + jitter)
+			end
+		end)
+	end
+end
+
 function LeaderboardServiceServer.Initialize(self: LeaderboardServiceServer)
-	-- Pre-create all ordered stores
-	for _, leaderboardType in ipairs(LeaderboardServiceShared.GetLeaderboardTypes()) do
-		for _, timeFrame in ipairs(LeaderboardServiceShared.GetTimeFrames()) do
-			local key = LeaderboardServiceShared.GetLeaderboardKey(leaderboardType, timeFrame)
-			self:_getOrderedStore(key)
-		end
+	-- Build definitions and pre-create ordered stores/cache entries
+	local definitions = self:_buildLeaderboardDefinitions()
+	for _, definition in ipairs(definitions) do
+		self:_getOrderedStore(definition.Key)
+		self:_getOrCreateCacheEntry(definition.LeaderboardType, definition.TimeFrame)
 	end
 
 	-- Pre-populate cache with currently online players
@@ -139,23 +398,17 @@ function LeaderboardServiceServer.Initialize(self: LeaderboardServiceServer)
 	-- Create the global leaderboards replica
 	self:_createLeaderboardReplica()
 
-	-- Load initial leaderboard data
-	task.wait(1) -- Small delay to let things initialize
-	self:_refreshAllLeaderboards()
+	-- Load initial leaderboard data and start refresh loops with gentle ramp-up
+	task.spawn(function()
+		task.wait(1)
+		self:_primeLeaderboards()
+		self:_startRefreshLoops()
+	end)
 
 	-- Handle new players joining - pre-populate their username in cache
 	Players.PlayerAdded:Connect(function(player)
-		-- Immediately cache the username for this player
 		self._usernameCache[player.UserId] = player.Name
-		
-		-- If this player is in any leaderboards, refresh to update their entry
-		-- (This is a lightweight check - we'll let the periodic refresh handle it)
-		-- But we can trigger a refresh if needed
-		task.spawn(function()
-			task.wait(2) -- Wait a moment for their data to potentially update
-			-- Check if they appear in any leaderboard and refresh if so
-			-- For now, we'll let the periodic refresh handle it
-		end)
+		self:_applyUsernameToCache(player.UserId, player.Name)
 	end)
 
 	-- Handle players leaving - keep their username in cache (it's still valid)
@@ -169,14 +422,6 @@ function LeaderboardServiceServer.Initialize(self: LeaderboardServiceServer)
 	-- Start username fetch processor
 	task.spawn(function()
 		self:_processUsernameQueue()
-	end)
-
-	-- Start periodic leaderboard refresh (every 30 seconds)
-	task.spawn(function()
-		while true do
-			task.wait(30)
-			self:_refreshAllLeaderboards()
-		end
 	end)
 
 	print("[LeaderboardService] Server initialized with Replica")
@@ -239,47 +484,30 @@ function LeaderboardServiceServer.GetTopPlayers(
 	timeFrame: TimeFrame,
 	count: number
 ): { LeaderboardEntry }
-	count = math.clamp(count, 1, 100) -- Max 100 entries
+	count = math.clamp(count or MAX_LEADERBOARD_ENTRIES, 1, MAX_LEADERBOARD_ENTRIES)
 
-	local key = LeaderboardServiceShared.GetLeaderboardKey(leaderboardType, timeFrame)
-	local store = self:_getOrderedStore(key)
-
-	local entries: { LeaderboardEntry } = {}
-
-	local success, result = pcall(function()
-		return store:GetSortedAsync(false, count)
-	end)
-
-	if success and result then
-		local page = result:GetCurrentPage()
-		local rank = 1
-
-		for _, entry in ipairs(page) do
-			local userId = tonumber(entry.key)
-			if userId then
-				-- Get username from cache or queue for async fetch
-				local username = self._usernameCache[userId]
-				if not username then
-					-- Use cached value if available, otherwise use "Loading..." and fetch async
-					username = "Loading..."
-					-- Queue for async fetch (will update replica later)
-					self:_fetchUsernameAsync(userId)
-				end
-
-				table.insert(entries, {
-					UserId = userId,
-					Username = username,
-					Value = entry.value,
-					Rank = rank,
-				})
-				rank += 1
-			end
-		end
+	local cache = self:_getOrCreateCacheEntry(leaderboardType, timeFrame)
+	if cache.lastUpdated == 0 then
+		self:_refreshLeaderboard(leaderboardType, timeFrame, {
+			force = true,
+			waitForResult = true,
+			reason = "InitialGetTop",
+		})
 	else
-		warn(`[LeaderboardService] Failed to get top players: {result}`)
+		local age = os.clock() - cache.lastUpdated
+		local maxAge = getRefreshIntervalFor(timeFrame) * 2
+		if age > maxAge and not cache.isFetching then
+			task.spawn(function()
+				self:_refreshLeaderboard(leaderboardType, timeFrame, { reason = "StaleGetTop" })
+			end)
+		end
 	end
 
-	return entries
+	if #cache.data == 0 then
+		return {}
+	end
+
+	return copyEntries(cache.data, count)
 end
 
 function LeaderboardServiceServer.GetPlayerRank(
@@ -288,32 +516,22 @@ function LeaderboardServiceServer.GetPlayerRank(
 	leaderboardType: LeaderboardType,
 	timeFrame: TimeFrame
 ): number?
-	local key = LeaderboardServiceShared.GetLeaderboardKey(leaderboardType, timeFrame)
-	local store = self:_getOrderedStore(key)
-
-	local success, result = pcall(function()
-		return store:GetSortedAsync(false, 100) -- Get top 100 to find rank
-	end)
-
-	if success and result then
-		local rank = 1
-		repeat
-			local page = result:GetCurrentPage()
-			for _, entry in ipairs(page) do
-				if tonumber(entry.key) == userId then
-					return rank
-				end
-				rank += 1
-			end
-
-			if result.IsFinished then
-				break
-			end
-			result:AdvanceToNextPageAsync()
-		until false
+	local cache = self:_getOrCreateCacheEntry(leaderboardType, timeFrame)
+	local cacheRank = cache.rankIndex[userId]
+	if cacheRank then
+		return cacheRank
 	end
 
-	return nil -- Player not in top 100 or error occurred
+	if cache.lastUpdated == 0 then
+		self:_refreshLeaderboard(leaderboardType, timeFrame, {
+			force = true,
+			waitForResult = true,
+			reason = "RankQuery",
+		})
+		return cache.rankIndex[userId]
+	end
+
+	return nil
 end
 
 function LeaderboardServiceServer.GetPlayersAroundRank(
@@ -323,17 +541,45 @@ function LeaderboardServiceServer.GetPlayersAroundRank(
 	timeFrame: TimeFrame,
 	range: number
 ): { LeaderboardEntry }
-	-- Get a larger set and filter for the range
+	range = range or 0
+	local cache = self:_getOrCreateCacheEntry(leaderboardType, timeFrame)
+
+	if cache.lastUpdated == 0 then
+		self:_refreshLeaderboard(leaderboardType, timeFrame, {
+			force = true,
+			waitForResult = true,
+			reason = "AroundRank",
+		})
+	elseif not cache.isFetching then
+		local age = os.clock() - cache.lastUpdated
+		local maxAge = getRefreshIntervalFor(timeFrame) * 2
+		if age > maxAge then
+			task.spawn(function()
+				self:_refreshLeaderboard(leaderboardType, timeFrame, { reason = "AroundRankStale" })
+			end)
+		end
+	end
+
+	if #cache.data == 0 then
+		return {}
+	end
+
 	local startRank = math.max(1, rank - range)
-	local endRank = rank + range
-	local count = endRank - startRank + 1
+	local endRank = math.min(rank + range, #cache.data)
+	if startRank > endRank then
+		return {}
+	end
 
-	local allEntries = self:GetTopPlayers(leaderboardType, timeFrame, math.min(count, 100))
 	local entries: { LeaderboardEntry } = {}
-
-	for _, entry in ipairs(allEntries) do
-		if entry.Rank >= startRank and entry.Rank <= endRank then
-			table.insert(entries, entry)
+	for i = startRank, endRank do
+		local entry = cache.data[i]
+		if entry then
+			entries[#entries + 1] = {
+				UserId = entry.UserId,
+				Username = entry.Username,
+				Value = entry.Value,
+				Rank = entry.Rank,
+			}
 		end
 	end
 
@@ -375,6 +621,27 @@ function LeaderboardServiceServer._fetchUsernameAsync(self: LeaderboardServiceSe
 	table.insert(self._usernameFetchQueue, userId)
 end
 
+function LeaderboardServiceServer._applyUsernameToCache(
+	self: LeaderboardServiceServer,
+	userId: number,
+	username: string
+)
+	for _, cache in pairs(self._leaderboardCache) do
+		local mutated = false
+
+		for _, entry in ipairs(cache.data) do
+			if entry.UserId == userId and entry.Username ~= username then
+				entry.Username = username
+				mutated = true
+			end
+		end
+
+		if mutated then
+			self:_updateLeaderboardReplica(cache.leaderboardType, cache.timeFrame, cache.data)
+		end
+	end
+end
+
 -- Process username fetch queue with rate limiting
 function LeaderboardServiceServer._processUsernameQueue(self: LeaderboardServiceServer)
 	while true do
@@ -390,6 +657,7 @@ function LeaderboardServiceServer._processUsernameQueue(self: LeaderboardService
 				local player = Players:GetPlayerByUserId(userId)
 				if player then
 					self._usernameCache[userId] = player.Name
+					self:_applyUsernameToCache(userId, player.Name)
 				else
 					-- Fetch from Roblox API
 					local success, result = pcall(function()
@@ -398,12 +666,10 @@ function LeaderboardServiceServer._processUsernameQueue(self: LeaderboardService
 
 					if success and result then
 						self._usernameCache[userId] = result
-						-- Refresh leaderboards to update usernames
-						task.spawn(function()
-							self:_refreshAllLeaderboards()
-						end)
+						self:_applyUsernameToCache(userId, result)
 					else
 						self._usernameCache[userId] = "Unknown"
+						self:_applyUsernameToCache(userId, "Unknown")
 						warn(`[LeaderboardService] Failed to fetch username for userId {userId}: {result}`)
 					end
 				end
